@@ -7,6 +7,7 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"sync"
 	"sync/atomic"
 )
@@ -80,7 +81,11 @@ func NewClient(bbscoutMCPPath string) (*Client, error) {
 	}
 
 	cmd := exec.Command(bbscoutMCPPath)
-	cmd.Stderr = os.Stderr // show bbscout-mcp logs in our terminal
+	cmd.Stderr = os.Stderr
+	// run bbscout-mcp from its own directory so it finds config.yaml and output/
+	cmd.Dir = filepath.Dir(bbscoutMCPPath)
+	// pass full environment so bbscout-mcp inherits PATH and tool locations
+	cmd.Env = os.Environ()
 
 	stdin, err := cmd.StdinPipe()
 	if err != nil {
