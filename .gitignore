@@ -1,0 +1,6 @@
+vulnussy
+vulnussy.exe
+.env
+*.env
+.DS_Store
+~/.vulnussy_history
