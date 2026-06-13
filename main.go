@@ -15,6 +15,12 @@ import (
 	"github.com/Cypher-CP0/vulnussy/ui"
 )
 
+// Orchestrator is the common interface for Claude and Qwen orchestrators.
+type Orchestrator interface {
+	Chat(ctx context.Context, msg string) (string, error)
+	Reset()
+}
+
 func main() {
 	// load .env before anything else
 	loadEnv(".env")
@@ -35,15 +41,33 @@ func main() {
 	defer mcpClient.Close()
 	ui.PrintSuccess("bbscout-mcp connected")
 
-	// connect to Claude
-	ui.PrintInfo("connecting to Claude API...")
-	orchestrator, err := claudePkg.NewOrchestrator(mcpClient)
-	if err != nil {
-		ui.PrintError(fmt.Sprintf("Claude API error: %v", err))
-		ui.PrintInfo("add ANTHROPIC_API_KEY to your .env file")
-		os.Exit(1)
+	// pick orchestrator — qwen3 (local) or claude (API)
+	var orchestrator Orchestrator
+	useQwen := os.Getenv("ANTHROPIC_API_KEY") == "" || os.Getenv("ORCHESTRATOR") == "qwen"
+
+	if useQwen {
+		ui.PrintInfo("connecting to Ollama (qwen3 orchestrator)...")
+		o, err := claudePkg.NewQwenOrchestrator(mcpClient)
+		if err != nil {
+			ui.PrintError(fmt.Sprintf("Ollama error: %v", err))
+			ui.PrintInfo("make sure Ollama is running: ollama serve")
+			os.Exit(1)
+		}
+		orchestrator = o
+		ui.PrintSuccess(fmt.Sprintf("qwen3 orchestrator connected @ %s",
+			getEnvOr("OLLAMA_HOST", "http://localhost:11434")))
+	} else {
+		ui.PrintInfo("connecting to Claude API...")
+		o, err := claudePkg.NewOrchestrator(mcpClient)
+		if err != nil {
+			ui.PrintError(fmt.Sprintf("Claude API error: %v", err))
+			ui.PrintInfo("add ANTHROPIC_API_KEY to .env or set ORCHESTRATOR=qwen to use local model")
+			os.Exit(1)
+		}
+		orchestrator = o
+		ui.PrintSuccess("Claude orchestrator connected")
 	}
-	ui.PrintSuccess("Claude connected")
+ 
 	fmt.Println()
 
 	ui.PrintHelp()
@@ -90,14 +114,22 @@ func main() {
 
 		default:
 			fmt.Println()
+			// start spinner while waiting for response
+			spinner := ui.NewSpinner("thinking...")
+			spinner.Start()
+ 
 			response, err := orchestrator.Chat(ctx, line)
+ 
+			spinner.Stop()
+ 
 			if err != nil {
 				ui.PrintError(fmt.Sprintf("error: %v", err))
 				continue
 			}
+ 
 			if response != "" {
 				fmt.Println()
-				color.New(color.FgWhite).Println(wrapText(response, 80))
+				ui.RenderResponse(response)
 				fmt.Println()
 			}
 		}
@@ -144,6 +176,13 @@ func loadEnv(path string) {
 			os.Setenv(key, val)
 		}
 	}
+}
+
+func getEnvOr(key, fallback string) string {
+	if v := os.Getenv(key); v != "" {
+		return v
+	}
+	return fallback
 }
 
 func buildPrompt() string {
