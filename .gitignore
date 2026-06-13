@@ -3,4 +3,5 @@ vulnussy.exe
 .env
 *.env
 .DS_Store
+bbscout-gpu_key.pem
 ~/.vulnussy_history
