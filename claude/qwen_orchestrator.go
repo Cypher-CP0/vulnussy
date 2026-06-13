@@ -15,13 +15,11 @@ import (
 	"github.com/Cypher-CP0/vulnussy/ui"
 )
 
-// QwenOrchestrator uses local Ollama (qwen3) as the orchestrator.
-// Drop-in replacement for Orchestrator — same Chat/Reset interface.
 type QwenOrchestrator struct {
-	host      string
-	model     string
-	mcpClient *bbscoutMCP.Client
-	history   []ollamaMsg
+	host       string
+	model      string
+	mcpClient  *bbscoutMCP.Client
+	history    []ollamaMsg
 	httpClient *http.Client
 }
 
@@ -49,8 +47,8 @@ type ollamaChatRequest struct {
 }
 
 type ollamaTool struct {
-	Type     string           `json:"type"`
-	Function ollamaToolFunc   `json:"function"`
+	Type     string         `json:"type"`
+	Function ollamaToolFunc `json:"function"`
 }
 
 type ollamaToolFunc struct {
@@ -69,24 +67,30 @@ type ollamaChatResponse struct {
 }
 
 const qwenSystemPrompt = `You are Vulnussy, an expert AI bug bounty hunting assistant.
-You have access to these tools in bbscout MCP server:
+You have access to these bbscout MCP tools:
 
 - recon: subdomain discovery, DNS resolution, live host detection
 - crawl: URL and API endpoint discovery
 - scan: nuclei vulnerability scanning + subdomain takeover detection
+- probe: HTTP probe interesting endpoints + AI triage of responses
 - triage: AI analysis of captured HTTP traffic from Caido/Burp
 
-STRICT RULES:
-1. ALWAYS call tools in this exact order: recon → crawl → scan
-2. NEVER call scan before recon has completed
-3. NEVER call crawl before recon has completed
-4. When user says "scan <target>", run: recon first, then crawl, then scan
-5. When scope is provided, pass it to ALL tool calls as the scope parameter
-6. After all tools complete, summarize findings clearly
+STRICT PIPELINE RULES:
+1. For "scan <target>": call recon → crawl → scan IN THIS ORDER
+2. NEVER call scan before recon completes
+3. After scan, if interesting_hosts_for_manual_testing is returned, call probe on them
+4. For probe: pass multi_agent=true and multi_agent_host="http://localhost:11435"
+5. When scope is provided, pass it to recon as scope array
+6. Always summarize findings clearly after all tools complete
 
-TOOL ORDER IS MANDATORY. Do not skip steps or reorder them.`
+PROBE TOOL USAGE:
+- Use probe on interesting hosts found by recon/scan
+- Always set multi_agent=true for better security analysis via Azure models
+- Set multi_agent_host="http://localhost:11435" (SSH tunnel to Azure VM)
+- Set common_paths=true to sweep /admin, /api, /.env etc automatically
 
-// NewQwenOrchestrator creates an orchestrator using local Ollama qwen3.
+TOOL ORDER IS MANDATORY. Summarize clearly after completion.`
+
 func NewQwenOrchestrator(mcpClient *bbscoutMCP.Client) (*QwenOrchestrator, error) {
 	host := os.Getenv("OLLAMA_HOST")
 	if host == "" {
@@ -98,13 +102,12 @@ func NewQwenOrchestrator(mcpClient *bbscoutMCP.Client) (*QwenOrchestrator, error
 	}
 
 	o := &QwenOrchestrator{
-		host:      host,
-		model:     model,
-		mcpClient: mcpClient,
-		httpClient: &http.Client{Timeout: 120 * time.Second},
+		host:       host,
+		model:      model,
+		mcpClient:  mcpClient,
+		httpClient: &http.Client{Timeout: 300 * time.Second},
 	}
 
-	// verify Ollama is reachable
 	if err := o.ping(); err != nil {
 		return nil, fmt.Errorf("ollama not reachable at %s: %w", host, err)
 	}
@@ -112,9 +115,7 @@ func NewQwenOrchestrator(mcpClient *bbscoutMCP.Client) (*QwenOrchestrator, error
 	return o, nil
 }
 
-// Chat sends a user message and returns the orchestrator's response.
 func (o *QwenOrchestrator) Chat(ctx context.Context, userMsg string) (string, error) {
-	// add system prompt on first message
 	if len(o.history) == 0 {
 		o.history = append(o.history, ollamaMsg{
 			Role:    "system",
@@ -129,25 +130,19 @@ func (o *QwenOrchestrator) Chat(ctx context.Context, userMsg string) (string, er
 
 	tools := buildOllamaTools()
 
-	// agentic loop
 	for {
 		resp, err := o.chat(ctx, tools)
 		if err != nil {
 			return "", err
 		}
 
-		// strip qwen3 think tags
 		resp.Message.Content = stripThinkTags(resp.Message.Content)
-
-		// append to history
 		o.history = append(o.history, resp.Message)
 
-		// no tool calls — we're done
 		if len(resp.Message.ToolCalls) == 0 {
 			return resp.Message.Content, nil
 		}
 
-		// execute tool calls
 		for _, tc := range resp.Message.ToolCalls {
 			toolName := tc.Function.Name
 			args := tc.Function.Arguments
@@ -162,7 +157,6 @@ func (o *QwenOrchestrator) Chat(ctx context.Context, userMsg string) (string, er
 				showToolSummary(toolName, result)
 			}
 
-			// add tool result to history
 			o.history = append(o.history, ollamaMsg{
 				Role:    "tool",
 				Content: result,
@@ -171,7 +165,6 @@ func (o *QwenOrchestrator) Chat(ctx context.Context, userMsg string) (string, er
 	}
 }
 
-// Reset clears conversation history.
 func (o *QwenOrchestrator) Reset() {
 	o.history = nil
 }
@@ -240,19 +233,12 @@ func buildOllamaTools() []ollamaTool {
 				Parameters: map[string]interface{}{
 					"type": "object",
 					"properties": map[string]interface{}{
-						"target": map[string]string{
-							"type":        "string",
-							"description": "Target domain e.g. launchdarkly.com",
-						},
+						"target": map[string]string{"type": "string", "description": "Target domain"},
 						"scope": map[string]interface{}{
-							"type":        "array",
-							"items":       map[string]string{"type": "string"},
+							"type": "array", "items": map[string]string{"type": "string"},
 							"description": "In-scope subdomains only",
 						},
-						"skip_ports": map[string]interface{}{
-							"type":        "boolean",
-							"description": "Skip port scan for speed",
-						},
+						"skip_ports": map[string]interface{}{"type": "boolean", "description": "Skip port scan"},
 					},
 					"required": []string{"target"},
 				},
@@ -266,18 +252,9 @@ func buildOllamaTools() []ollamaTool {
 				Parameters: map[string]interface{}{
 					"type": "object",
 					"properties": map[string]interface{}{
-						"target": map[string]string{
-							"type":        "string",
-							"description": "Target domain",
-						},
-						"depth": map[string]interface{}{
-							"type":        "integer",
-							"description": "Crawl depth, default 3",
-						},
-						"skip_gau": map[string]interface{}{
-							"type":        "boolean",
-							"description": "Skip historical URLs",
-						},
+						"target":   map[string]string{"type": "string", "description": "Target domain"},
+						"depth":    map[string]interface{}{"type": "integer", "description": "Crawl depth"},
+						"skip_gau": map[string]interface{}{"type": "boolean", "description": "Skip historical URLs"},
 					},
 					"required": []string{"target"},
 				},
@@ -287,24 +264,36 @@ func buildOllamaTools() []ollamaTool {
 			Type: "function",
 			Function: ollamaToolFunc{
 				Name:        "scan",
-				Description: "Nuclei vulnerability scanning and subdomain takeover detection.",
+				Description: "Nuclei vulnerability scanning and subdomain takeover detection. Returns interesting hosts for probing.",
 				Parameters: map[string]interface{}{
 					"type": "object",
 					"properties": map[string]interface{}{
-						"target": map[string]string{
-							"type":        "string",
-							"description": "Target domain",
-						},
-						"severity": map[string]interface{}{
-							"type":        "string",
-							"description": "Severity filter: low,medium,high,critical",
-						},
-						"use_urls": map[string]interface{}{
-							"type":        "boolean",
-							"description": "Scan crawled URLs instead of live hosts",
-						},
+						"target":   map[string]string{"type": "string", "description": "Target domain"},
+						"severity": map[string]interface{}{"type": "string", "description": "Severity filter"},
+						"use_urls": map[string]interface{}{"type": "boolean", "description": "Scan crawled URLs"},
 					},
 					"required": []string{"target"},
+				},
+			},
+		},
+		{
+			Type: "function",
+			Function: ollamaToolFunc{
+				Name:        "probe",
+				Description: "Probe specific URLs with HTTP requests and AI triage. Use after scan on interesting hosts. Set multi_agent=true for Azure-powered analysis.",
+				Parameters: map[string]interface{}{
+					"type": "object",
+					"properties": map[string]interface{}{
+						"urls": map[string]interface{}{
+							"type": "array", "items": map[string]string{"type": "string"},
+							"description": "URLs to probe",
+						},
+						"target":           map[string]string{"type": "string", "description": "Target domain"},
+						"common_paths":     map[string]interface{}{"type": "boolean", "description": "Sweep /admin /api /.env etc"},
+						"multi_agent":      map[string]interface{}{"type": "boolean", "description": "Use Azure multi-model triage"},
+						"multi_agent_host": map[string]interface{}{"type": "string", "description": "Azure Ollama host via SSH tunnel"},
+					},
+					"required": []string{"urls", "target"},
 				},
 			},
 		},
@@ -316,22 +305,10 @@ func buildOllamaTools() []ollamaTool {
 				Parameters: map[string]interface{}{
 					"type": "object",
 					"properties": map[string]interface{}{
-						"input_file": map[string]string{
-							"type":        "string",
-							"description": "Path to Caido JSON export",
-						},
-						"target": map[string]string{
-							"type":        "string",
-							"description": "Target domain",
-						},
-						"concurrency": map[string]interface{}{
-							"type":        "integer",
-							"description": "Parallel Ollama requests",
-						},
-						"threshold": map[string]interface{}{
-							"type":        "integer",
-							"description": "Min heuristic score",
-						},
+						"input_file":  map[string]string{"type": "string", "description": "Path to Caido JSON export"},
+						"target":      map[string]string{"type": "string", "description": "Target domain"},
+						"concurrency": map[string]interface{}{"type": "integer", "description": "Parallel requests"},
+						"threshold":   map[string]interface{}{"type": "integer", "description": "Min heuristic score"},
 					},
 					"required": []string{"input_file", "target"},
 				},
@@ -339,6 +316,7 @@ func buildOllamaTools() []ollamaTool {
 		},
 	}
 }
+
 
 func stripThinkTags(s string) string {
 	if idx := strings.LastIndex(s, "</think>"); idx != -1 {
